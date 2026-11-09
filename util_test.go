@@ -6,8 +6,30 @@ package tag
 
 import (
 	"bytes"
+	"strconv"
 	"testing"
 )
+
+func TestReadBytesLengthConversion(t *testing.T) {
+	if strconv.IntSize != 64 {
+		t.Skip("all uint lengths fit in int64 on 32-bit platforms")
+	}
+	if b, err := readBytes(bytes.NewReader([]byte("not empty")), ^uint(0)); err == nil {
+		t.Fatalf("unrepresentable length returned %q without error", b)
+	}
+}
+
+func TestReadBytesLarge(t *testing.T) {
+	// The up-front threshold is not a limit on successful reads.
+	want := bytes.Repeat([]byte{0x37}, readBytesMaxUpfront+1)
+	got, err := readBytes(bytes.NewReader(want), uint(len(want)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("large read returned incorrect data (length %d)", len(got))
+	}
+}
 
 func TestGetBit(t *testing.T) {
 	for i := uint(0); i < 8; i++ {

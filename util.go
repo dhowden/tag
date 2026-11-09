@@ -7,6 +7,7 @@ package tag
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 )
 
@@ -45,6 +46,9 @@ func readUint64LittleEndian(r io.Reader) (uint64, error) {
 const readBytesMaxUpfront = 10 << 20 // 10MB
 
 func readBytes(r io.Reader, n uint) ([]byte, error) {
+	if int64(n) < 0 {
+		return nil, errors.New("read length exceeds int64 range")
+	}
 	if n > readBytesMaxUpfront {
 		b := &bytes.Buffer{}
 		if _, err := io.CopyN(b, r, int64(n)); err != nil {
