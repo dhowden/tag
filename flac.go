@@ -71,15 +71,17 @@ func (m *metadataFLAC) readFLACMetadataBlock(r io.ReadSeeker) (last bool, err er
 		return
 	}
 
+	block := &io.LimitedReader{R: r, N: int64(blockLen)}
 	switch blockType(blockHeader[0]) {
 	case vorbisCommentBlock:
-		err = m.readVorbisComment(r)
+		err = m.readVorbisComment(block)
 
 	case pictureBlock:
-		err = m.readPictureBlock(r)
-
-	default:
-		_, err = r.Seek(int64(blockLen), io.SeekCurrent)
+		err = m.readPictureBlock(block)
+	}
+	if err == nil {
+		// Consume any unparsed bytes without crossing into the next block.
+		_, err = io.CopyN(io.Discard, block, block.N)
 	}
 	return
 }
