@@ -5,6 +5,7 @@
 package tag
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -100,6 +101,7 @@ func readID3v2Header(r io.Reader) (h *id3v2Header, offset uint, err error) {
 		Size:              uint(get7BitChunkedInt(b[3:7])),
 	}
 
+	r = io.LimitReader(r, int64(h.Size))
 	if h.ExtendedHeader {
 		switch vers {
 		case ID3v2_3:
@@ -109,23 +111,30 @@ func readID3v2Header(r io.Reader) (h *id3v2Header, offset uint, err error) {
 			}
 			// skip header, size is excluding len bytes
 			extendedHeaderSize := uint(getInt(b))
+			if h.Size < 4 || extendedHeaderSize > h.Size-4 {
+				return nil, 0, errors.New("ID3v23 extended header exceeds tag size")
+			}
 			_, err = readBytes(r, extendedHeaderSize)
 			if err != nil {
 				return nil, 0, fmt.Errorf("expected to read %d bytes (ID3v23 skip extended header): %v", extendedHeaderSize, err)
 			}
-			offset += extendedHeaderSize
+			offset += 4 + extendedHeaderSize
 		case ID3v2_4:
 			b, err := readBytes(r, 4)
 			if err != nil {
 				return nil, 0, fmt.Errorf("expected to read 4 bytes (ID3v24 extended header len): %v", err)
 			}
 			// skip header, size is synchsafe int including len bytes
-			extendedHeaderSize := uint(get7BitChunkedInt(b)) - 4
+			extendedHeaderSize := uint(get7BitChunkedInt(b))
+			if extendedHeaderSize < 4 || extendedHeaderSize > h.Size {
+				return nil, 0, errors.New("invalid ID3v24 extended header size")
+			}
+			extendedHeaderSize -= 4
 			_, err = readBytes(r, extendedHeaderSize)
 			if err != nil {
 				return nil, 0, fmt.Errorf("expected to read %d bytes (ID3v24 skip extended header): %v", extendedHeaderSize, err)
 			}
-			offset += extendedHeaderSize
+			offset += 4 + extendedHeaderSize
 		default:
 			// nop, only 2.3 and 2.4 should have extended header
 		}
@@ -233,6 +242,8 @@ func readID3v2_4FrameHeader(r io.Reader) (name string, size uint, headerSize uin
 // readID3v2Frames reads ID3v2 frames from the given reader using the ID3v2Header.
 func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]interface{}, error) {
 	result := make(map[string]interface{})
+	// The tag size excludes its ten-byte header.
+	offset -= 10
 
 	for offset < h.Size {
 		var err error
@@ -240,12 +251,23 @@ func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]inter
 		var size, headerSize uint
 		var flags *id3v2FrameFlags
 
+		first, err := readBytes(r, 1)
+		if err == io.EOF && h.Unsynchronisation {
+			break // Encoded tag size can exceed the unsynchronised size.
+		}
+		if err != nil {
+			return nil, err
+		}
+		if first[0] == 0 {
+			break // Padding need not contain a full frame header.
+		}
+		header := io.MultiReader(bytes.NewReader(first), r)
 		switch h.Version {
 		case ID3v2_2:
-			name, size, headerSize, err = readID3v2_2FrameHeader(r)
+			name, size, headerSize, err = readID3v2_2FrameHeader(header)
 
 		case ID3v2_3:
-			name, size, headerSize, err = readID3v2_3FrameHeader(r)
+			name, size, headerSize, err = readID3v2_3FrameHeader(header)
 			if err != nil {
 				return nil, err
 			}
@@ -253,7 +275,7 @@ func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]inter
 			headerSize += 2
 
 		case ID3v2_4:
-			name, size, headerSize, err = readID3v2_4FrameHeader(r)
+			name, size, headerSize, err = readID3v2_4FrameHeader(header)
 			if err != nil {
 				return nil, err
 			}
@@ -272,22 +294,29 @@ func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]inter
 			break
 		}
 
-		offset += headerSize + size
-
 		// Avoid corrupted padding (see http://id3.org/Compliance%20Issues).
-		if !validID3Frame(h.Version, name) && offset > h.Size {
-			break
+		if headerSize > h.Size-offset || size > h.Size-offset-headerSize {
+			if !validID3Frame(h.Version, name) {
+				break
+			}
+			return nil, errors.New("ID3v2 frame exceeds tag size")
 		}
+		offset += headerSize + size
+		frame := &io.LimitedReader{R: r, N: int64(size)}
 
 		if flags != nil {
+			if h.Version == ID3v2_4 && flags.GroupIdentity {
+				if _, err := readBytes(frame, 1); err != nil {
+					return nil, err
+				}
+			}
 			if flags.Compression {
 				switch h.Version {
 				case ID3v2_3:
 					// No data length indicator defined.
-					if _, err := read7BitChunkedUint(r, 4); err != nil { // read 4
+					if _, err := readBytes(frame, 4); err != nil {
 						return nil, err
 					}
-					size -= 4
 
 				case ID3v2_4:
 					// Must have a data length indicator (to give the size) if compression is enabled.
@@ -300,27 +329,30 @@ func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]inter
 				}
 			}
 
+			if flags.Encryption {
+				if _, err := readBytes(frame, 1); err != nil {
+					return nil, err
+				}
+			}
+			if h.Version == ID3v2_3 && flags.GroupIdentity {
+				if _, err := readBytes(frame, 1); err != nil {
+					return nil, err
+				}
+			}
 			if flags.DataLengthIndicator {
 				if h.Version == ID3v2_3 {
 					return nil, fmt.Errorf("data length indicator set but not defined for %v", ID3v2_3)
 				}
 
-				size, err = read7BitChunkedUint(r, 4)
+				// The indicator describes decoded data, not the encoded frame extent.
+				_, err = read7BitChunkedUint(frame, 4)
 				if err != nil { // read 4
 					return nil, err
 				}
 			}
-
-			if flags.Encryption {
-				_, err = readBytes(r, 1) // read 1 byte of encryption method
-				if err != nil {
-					return nil, err
-				}
-				size--
-			}
 		}
 
-		b, err := readBytes(r, size)
+		b, err := readBytes(frame, uint(frame.N))
 		if err != nil {
 			return nil, err
 		}
@@ -431,9 +463,9 @@ func ReadID3v2Tags(r io.ReadSeeker) (Metadata, error) {
 		return nil, err
 	}
 
-	var ur io.Reader = r
+	var ur io.Reader = io.LimitReader(r, int64(h.Size-(offset-10)))
 	if h.Unsynchronisation {
-		ur = &unsynchroniser{Reader: r}
+		ur = &unsynchroniser{Reader: ur}
 	}
 
 	f, err := readID3v2Frames(ur, offset, h)
@@ -445,7 +477,7 @@ func ReadID3v2Tags(r io.ReadSeeker) (Metadata, error) {
 
 var id3v2genreRe = regexp.MustCompile(`(.*[^(]|.* |^)\(([0-9]+)\) *(.*)$`)
 
-//  id3v2genre parse a id3v2 genre tag and expand the numeric genres
+// id3v2genre parse a id3v2 genre tag and expand the numeric genres
 func id3v2genre(genre string) string {
 	c := true
 	for c {
