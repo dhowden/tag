@@ -7,7 +7,6 @@ package tag
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -79,23 +78,46 @@ func ReadAtoms(r io.ReadSeeker) (Metadata, error) {
 		data:     make(map[string]interface{}),
 		fileType: UnknownFileType,
 	}
-	err := m.readAtoms(r)
+	start, err := r.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, err
+	}
+	end, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = r.Seek(start, io.SeekStart); err != nil {
+		return nil, err
+	}
+	err = m.readAtoms(r, end, false, true)
 	return m, err
 }
 
-func (m metadataMP4) readAtoms(r io.ReadSeeker) error {
+func (m metadataMP4) readAtoms(r io.ReadSeeker, end int64, items, topLevel bool) error {
 	for {
-		name, size, err := readAtomHeader(r)
+		start, err := r.Seek(0, io.SeekCurrent)
 		if err != nil {
-			if err == io.EOF {
-				return nil
-			}
 			return err
 		}
+		if start == end {
+			return nil
+		}
+		if start > end {
+			return fmt.Errorf("atom outside parent")
+		}
+		name, size, headerSize, err := readAtomHeader(r, uint64(end-start), topLevel)
+		if err != nil {
+			return err
+		}
+		atomEnd := start + int64(size)
+		payloadSize := size - headerSize
 
 		switch name {
 		case "meta":
-			// next_item_id (int32)
+			// FullBox version and flags.
+			if payloadSize < 4 {
+				return fmt.Errorf("meta atom missing version and flags")
+			}
 			_, err := readBytes(r, 4)
 			if err != nil {
 				return err
@@ -103,58 +125,59 @@ func (m metadataMP4) readAtoms(r io.ReadSeeker) error {
 			fallthrough
 
 		case "moov", "udta", "ilst":
-			return m.readAtoms(r)
+			if err := m.readAtoms(r, atomEnd, name == "ilst", false); err != nil {
+				return err
+			}
+			continue
 		}
 
 		_, ok := atoms[name]
 		var data []string
-		if name == "----" {
-			name, data, err = readCustomAtom(r, size)
+		if items && name == "----" {
+			name, data, err = readCustomAtom(r, payloadSize)
 			if err != nil {
 				return err
 			}
 
 			if name != "----" {
 				ok = true
-				size = 0 // already read data
 			}
 		}
 
-		if !ok {
-			_, err := r.Seek(int64(size-8), io.SeekCurrent)
-			if err != nil {
+		if items && ok {
+			if err := m.readAtomData(r, name, payloadSize, data); err != nil {
 				return err
 			}
-			continue
 		}
 
-		err = m.readAtomData(r, name, size-8, data)
-		if err != nil {
+		if _, err = r.Seek(atomEnd, io.SeekStart); err != nil {
 			return err
 		}
 	}
 }
 
-func (m metadataMP4) readAtomData(r io.ReadSeeker, name string, size uint32, processedData []string) error {
+func (m metadataMP4) readAtomData(r io.ReadSeeker, name string, size uint64, processedData []string) error {
 	var b []byte
-	var err error
 	var contentType string
 	if len(processedData) > 0 {
 		b = []byte(strings.Join(processedData, ";")) // add delimiter if multiple data fields
 		contentType = "text"
 	} else {
-		// read the data
+		dataName, dataSize, headerSize, err := readAtomHeader(r, size, false)
+		if err != nil {
+			return err
+		}
+		if dataName != "data" {
+			return fmt.Errorf("expected data atom, got %q", dataName)
+		}
+		size = dataSize - headerSize
+		if uint64(uint(size)) != size {
+			return fmt.Errorf("atom data size cannot be represented: %d", size)
+		}
 		b, err = readBytes(r, uint(size))
 		if err != nil {
 			return err
 		}
-		if len(b) < 8 {
-			return fmt.Errorf("invalid encoding: expected at least %d bytes, got %d", 8, len(b))
-		}
-
-		// "data" + size (4 bytes each)
-		b = b[8:]
-
 		if len(b) < 4 {
 			return fmt.Errorf("invalid encoding: expected at least %d bytes, for class, got %d", 4, len(b))
 		}
@@ -221,12 +244,43 @@ func (m metadataMP4) readAtomData(r io.ReadSeeker, name string, size uint32, pro
 	return nil
 }
 
-func readAtomHeader(r io.ReadSeeker) (name string, size uint32, err error) {
-	err = binary.Read(r, binary.BigEndian, &size)
+func readAtomHeader(r io.Reader, remaining uint64, topLevel bool) (name string, size, headerSize uint64, err error) {
+	if remaining < 8 {
+		err = io.ErrUnexpectedEOF
+		return
+	}
+	var shortSize uint32
+	err = binary.Read(r, binary.BigEndian, &shortSize)
 	if err != nil {
 		return
 	}
 	name, err = readString(r, 4)
+	if err != nil {
+		return
+	}
+	headerSize = 8
+	size = uint64(shortSize)
+	switch size {
+	case 0:
+		if !topLevel {
+			err = fmt.Errorf("zero-sized atom is only valid at top level")
+			return
+		}
+		size = remaining
+	case 1:
+		headerSize = 16
+		if remaining < headerSize {
+			err = io.ErrUnexpectedEOF
+			return
+		}
+		err = binary.Read(r, binary.BigEndian, &size)
+		if err != nil {
+			return
+		}
+	}
+	if size < headerSize || size > remaining {
+		err = fmt.Errorf("invalid atom size %d (header %d, remaining %d)", size, headerSize, remaining)
+	}
 	return
 }
 
@@ -235,24 +289,24 @@ func readAtomHeader(r io.ReadSeeker) (name string, size uint32, err error) {
 // We check that mean is "com.apple.iTunes" or others and we use the subname as
 // the name, and move to the data atom.
 // Data atom could have multiple data values, each with a header.
-// If anything goes wrong, we jump at the end of the "----" atom.
-func readCustomAtom(r io.ReadSeeker, size uint32) (_ string, data []string, _ error) {
+// All subatoms must fit inside the "----" payload.
+func readCustomAtom(r io.ReadSeeker, size uint64) (_ string, data []string, _ error) {
 	subNames := make(map[string]string)
 
-	for size > 8 {
-		subName, subSize, err := readAtomHeader(r)
+	for size > 0 {
+		subName, subSize, headerSize, err := readAtomHeader(r, size, false)
 		if err != nil {
 			return "", nil, err
 		}
 
 		// Remove the size of the atom from the size counter
-		if size >= subSize {
-			size -= subSize
-		} else {
-			return "", nil, errors.New("--- invalid size")
+		size -= subSize
+		payloadSize := subSize - headerSize
+		if uint64(uint(payloadSize)) != payloadSize {
+			return "", nil, fmt.Errorf("custom atom data size cannot be represented: %d", payloadSize)
 		}
 
-		b, err := readBytes(r, uint(subSize-8))
+		b, err := readBytes(r, uint(payloadSize))
 		if err != nil {
 			return "", nil, err
 		}
@@ -266,12 +320,6 @@ func readCustomAtom(r io.ReadSeeker, size uint32) (_ string, data []string, _ er
 		case "data":
 			data = append(data, string(b[4:]))
 		}
-	}
-
-	// there should remain only the header size
-	if size != 8 {
-		err := errors.New("---- atom out of bounds")
-		return "", nil, err
 	}
 
 	if !means[subNames["mean"]] || subNames["name"] == "" || len(data) == 0 {
