@@ -125,12 +125,11 @@ func (m *metadataVorbis) readPictureBlock(r io.Reader) error {
 		return err
 	}
 
-	dataLen, err := readInt(r, 4)
+	dataLen, err := readUint(r, 4)
 	if err != nil {
 		return err
 	}
-	data := make([]byte, dataLen)
-	_, err = io.ReadFull(r, data)
+	data, err := readBytes(r, dataLen)
 	if err != nil {
 		return err
 	}

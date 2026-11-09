@@ -5,9 +5,34 @@
 package tag
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"os"
+	"runtime"
 	"testing"
 )
+
+func TestReadFromTruncatedFLACPicture(t *testing.T) {
+	data, err := base64.StdEncoding.DecodeString("ZkxhQ4YAACkAAAADAAAACWltYWdlL3BuZwAAAAAAAAAAAAAAAAAAAAAAAAAAf////w==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Use the input from issue #116, but declare 64 MiB rather than 2 GiB
+	// so a regression fails without exhausting the test process's memory.
+	binary.BigEndian.PutUint32(data[len(data)-4:], 64<<20)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err = ReadFrom(bytes.NewReader(data))
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Fatal("expected an error for missing picture data")
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 16<<20 {
+		t.Fatalf("allocated %d bytes for a %d-byte truncated FLAC", allocated, len(data))
+	}
+}
 
 type testMetadata struct {
 	Album       string
